@@ -11,6 +11,9 @@ class AuthManager {
         this.currentSessionId = this._getOrCreateLocalSessionId();
         this._sessionUnsubscribe = null;
         this.onConcurrentSessionTerminated = null;
+        this._lastServerProgress = {};
+        this._lastLoadSucceeded = false;
+        this._lastLoadUid = null;
     }
 
     _getOrCreateLocalSessionId() {
@@ -216,32 +219,20 @@ class AuthManager {
         }
     }
 
-    // ─── USER DATA (SWR INSTANT LOADING) ───
+    // ─── USER DATA (CARREGAMENTO DIRETO DO FIRESTORE, SEM CACHE LOCAL) ───
     async loadUserData() {
         if (!this.currentUser) return;
         const uid = this.currentUser.uid;
-        const cacheKey = `user_data_${uid}`;
-
-        // 1. Carrega imediatamente do SWR Cache se existir (0ms)
-        if (typeof swrCache !== 'undefined' && !this.userData) {
-            const cachedUser = swrCache.get(cacheKey);
-            if (cachedUser) {
-                this.userData = cachedUser;
-            }
-        }
 
         try {
             const docPromise = fbDB.collection('users').doc(uid).get();
-            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500));
+            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 15000));
             const doc = await Promise.race([docPromise, timeoutPromise]);
             const isMaster = this.isAdminEmail(this.currentUser.email);
 
             if (doc && doc.exists) {
                 const data = doc.data();
                 this.userData = data;
-                if (typeof swrCache !== 'undefined') {
-                    swrCache.set(cacheKey, data);
-                }
 
                 // Garante role: 'teacher' se for master email
                 if (isMaster && this.userData.role !== 'teacher') {
@@ -1079,37 +1070,146 @@ class AuthManager {
         return true;
     }
 
+    // ─── GUARDA DE NÃO-REGRESSÃO PARA PROTEÇÃO CONTRA RESET DE CONTA ───
+    _mergeNonRegressiveProgress(prev, next) {
+        if (!prev || typeof prev !== 'object') return next;
+        if (!next || typeof next !== 'object') return prev;
+
+        const merged = { ...next };
+
+        const prevLevel = Number(prev.level || 1);
+        const nextLevel = Number(next.level || 1);
+        merged.level = Math.max(prevLevel, nextLevel);
+
+        const prevXp = Number(prev.xp || 0);
+        const nextXp = Number(next.xp || 0);
+        if (merged.level === prevLevel && nextXp < prevXp) {
+            merged.xp = prevXp;
+        }
+
+        if (prev.introCompleted) merged.introCompleted = true;
+        if (prev.onboardingCompleted) merged.onboardingCompleted = true;
+        if (prev.initialized) merged.initialized = true;
+
+        // Preserva todos os capítulos já concluídos ou em andamento
+        const prevChapters = (prev.chapters && typeof prev.chapters === 'object') ? prev.chapters : {};
+        const nextChapters = (next.chapters && typeof next.chapters === 'object') ? next.chapters : {};
+        const mergedChapters = { ...prevChapters, ...nextChapters };
+        Object.keys(prevChapters).forEach(chId => {
+            const pCh = prevChapters[chId];
+            const nCh = mergedChapters[chId];
+            if (pCh && typeof pCh === 'object') {
+                const combined = { ...pCh, ...(nCh && typeof nCh === 'object' ? nCh : {}) };
+                if (pCh.completed) combined.completed = true;
+                Object.keys(pCh).forEach(stepKey => {
+                    if (pCh[stepKey] === true) combined[stepKey] = true;
+                });
+                mergedChapters[chId] = combined;
+            }
+        });
+        merged.chapters = mergedChapters;
+
+        // Preserva desbloqueios de capítulos (união sem regressão)
+        const prevUnlocks = Array.isArray(prev.chapterUnlocks) ? prev.chapterUnlocks : [];
+        const nextUnlocks = Array.isArray(next.chapterUnlocks) ? next.chapterUnlocks : [];
+        if (prevUnlocks.length > 0 || nextUnlocks.length > 0) {
+            merged.chapterUnlocks = Array.from(new Set([...prevUnlocks, ...nextUnlocks]));
+        }
+
+        // Preserva bosses derrotados
+        if (prev.bossesDefeated && typeof prev.bossesDefeated === 'object') {
+            merged.bossesDefeated = {
+                ...prev.bossesDefeated,
+                ...(next.bossesDefeated && typeof next.bossesDefeated === 'object' ? next.bossesDefeated : {})
+            };
+        }
+
+        // Preserva câmaras do Abismo concluídas
+        if (prev.abyss && typeof prev.abyss === 'object') {
+            const nextAbyss = (next.abyss && typeof next.abyss === 'object') ? next.abyss : {};
+            const sameSeason = !prev.abyss.seasonCycle || !nextAbyss.seasonCycle || prev.abyss.seasonCycle === nextAbyss.seasonCycle;
+            if (sameSeason) {
+                merged.abyss = {
+                    ...prev.abyss,
+                    ...nextAbyss,
+                    completedChambers: {
+                        ...(prev.abyss.completedChambers || {}),
+                        ...(nextAbyss.completedChambers || {})
+                    },
+                    claimedRewards: {
+                        ...(prev.abyss.claimedRewards || {}),
+                        ...(nextAbyss.claimedRewards || {})
+                    }
+                };
+            }
+        }
+
+        return merged;
+    }
+
     // ─── FIRESTORE: SAVE/LOAD PROGRESS ───
-    async saveProgress(gameState, targetUid = null) {
+    async saveProgress(gameState, targetUid = null, options = {}) {
         const uid = targetUid || this.currentUser?.uid;
-        if (!uid) return;
+        if (!uid || !gameState || typeof gameState !== 'object') return false;
+
+        const isSelf = !targetUid || (this.currentUser && this.currentUser.uid === targetUid);
+        const allowOverride = !!(options && options.allowOverride);
+        let stateToPersist = gameState;
+
+        if (isSelf && !allowOverride && this._lastServerProgress[uid]) {
+            const prev = this._lastServerProgress[uid];
+            const prevHasProgress = (
+                Number(prev.level || 1) > 1 ||
+                Number(prev.xp || 0) > 0 ||
+                (prev.chapters && Object.keys(prev.chapters).length > 0) ||
+                !!prev.introCompleted
+            );
+            const nextLooksBlank = (
+                Number(gameState.level || 1) <= 1 &&
+                Number(gameState.xp || 0) === 0 &&
+                (!gameState.chapters || Object.keys(gameState.chapters).length === 0) &&
+                !gameState.introCompleted
+            );
+            if (prevHasProgress && nextLooksBlank) {
+                console.error('[Auth] BLOCKED regressive saveProgress attempt: refusing to overwrite existing progress with blank state.');
+                return false;
+            }
+            stateToPersist = this._mergeNonRegressiveProgress(prev, gameState);
+        }
+
         try {
-            if (!targetUid || (this.currentUser && this.currentUser.uid === targetUid)) {
-                if (this.userData) {
-                    this.userData.gameProgress = gameState;
-                }
-                if (typeof swrCache !== 'undefined') {
-                    swrCache.set(`user_data_${uid}`, this.userData);
-                }
+            if (isSelf && this.userData) {
+                this.userData.gameProgress = stateToPersist;
             }
             await fbDB.collection('users').doc(uid).set({
-                gameProgress: gameState,
+                gameProgress: stateToPersist,
                 lastPlayed: firebase.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
+
+            try {
+                this._lastServerProgress[uid] = JSON.parse(JSON.stringify(stateToPersist));
+            } catch (_) {
+                this._lastServerProgress[uid] = { ...stateToPersist };
+            }
+            return true;
         } catch (e) { 
             console.warn('[Auth] saveProgress failed:', e); 
+            return false;
         }
     }
 
     async loadProgress() {
         if (!this.currentUser) return null;
         const uid = this.currentUser.uid;
+        this._lastLoadSucceeded = false;
+        this._lastLoadUid = uid;
 
-        // 1. Busca do Firestore diretamente com timeout rápido e controlado (4.5s)
+        // Busca direta no Firestore (servidor) sem cache local
         try {
             const docPromise = fbDB.collection('users').doc(uid).get();
-            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 4500));
+            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 15000));
             const doc = await Promise.race([docPromise, timeoutPromise]);
+            this._lastLoadSucceeded = true;
             if (doc && doc.exists) {
                 const data = doc.data();
                 if (data) {
@@ -1117,9 +1217,6 @@ class AuthManager {
                         this.userData = { ...this.userData, ...data };
                     } else {
                         this.userData = data;
-                    }
-                    if (typeof swrCache !== 'undefined') {
-                        swrCache.set(`user_data_${uid}`, this.userData);
                     }
                     
                     let progress = data.gameProgress || {};
@@ -1304,26 +1401,21 @@ class AuthManager {
                         }
                     }
 
+                    try {
+                        this._lastServerProgress[uid] = JSON.parse(JSON.stringify(progress));
+                    } catch (_) {
+                        this._lastServerProgress[uid] = { ...progress };
+                    }
+
                     return progress;
                 }
             }
+            return null;
         } catch (e) { 
-            console.warn('[Auth] loadProgress Firestore fetch notice/timeout:', e); 
+            this._lastLoadSucceeded = false;
+            console.warn('[Auth] loadProgress Firestore fetch error/timeout:', e); 
+            throw e;
         }
-
-        // 2. Fallback para cache em memória ou SWR
-        if (typeof swrCache !== 'undefined') {
-            const cachedUser = swrCache.get(`user_data_${uid}`);
-            if (cachedUser && cachedUser.gameProgress) {
-                return cachedUser.gameProgress;
-            }
-        }
-
-        if (this.userData && this.userData.gameProgress) {
-            return this.userData.gameProgress;
-        }
-
-        return null;
     }
 
     async updateDisplayName(newName) {
@@ -1471,14 +1563,14 @@ class AuthManager {
             if (!data || !data.gameProgress) throw new Error('Dados do snapshot estão corrompidos ou incompletos.');
 
             // Atualiza o documento principal do usuário (suportando restauração pelo professor para outro targetUid)
-            await this.saveProgress(data.gameProgress, uid);
+            await this.saveProgress(data.gameProgress, uid, { allowOverride: true });
 
             // Atualiza o estado em memória da engine se for o próprio usuário autenticado
             const activeEngine = (typeof app !== 'undefined' && app.engine) || (typeof window !== 'undefined' && window.engine) || (typeof engine !== 'undefined' ? engine : null);
             if (this.currentUser && this.currentUser.uid === uid && activeEngine) {
                 activeEngine.state = { ...activeEngine.getDefaultState(), ...activeEngine._sanitizeState(data.gameProgress) };
-                if (typeof activeEngine.save === 'function') activeEngine.save();
-                try { localStorage.setItem(`gc_save_${uid}`, JSON.stringify(activeEngine.state)); } catch (e) {}
+                activeEngine._cloudLoaded = true;
+                activeEngine._cloudUid = uid;
             }
 
             return {

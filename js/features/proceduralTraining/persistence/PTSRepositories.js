@@ -9,7 +9,7 @@ class PTSRepositories {
     }
 
     /**
-     * Salva o perfil do jogador no Firestore com fallback em LocalStorage
+     * Salva o perfil do jogador diretamente no Firestore (sem cache local)
      */
     async savePlayerProfile(profile) {
         if (!profile || !profile.playerId) return;
@@ -21,18 +21,12 @@ class PTSRepositories {
                 await db.collection('pts_player_profiles').doc(profile.playerId).set(data, { merge: true });
             }
         } catch (e) {
-            console.warn('[PTS Persistence] Erro ao salvar no Firestore, usando fallback local:', e);
+            console.warn('[PTS Persistence] Erro ao salvar no Firestore:', e);
         }
-
-        try {
-            if (typeof localStorage !== 'undefined') {
-                localStorage.setItem(`${this.storageKeyPrefix}profile_${profile.playerId}`, JSON.stringify(data));
-            }
-        } catch (e) {}
     }
 
     /**
-     * Carrega o perfil de aprendizagem do jogador
+     * Carrega o perfil de aprendizagem do jogador diretamente do Firestore (sem cache local)
      */
     async loadPlayerProfile(playerId) {
         if (!playerId) return new PlayerLearningProfile('guest');
@@ -46,23 +40,14 @@ class PTSRepositories {
                 }
             }
         } catch (e) {
-            console.warn('[PTS Persistence] Erro ao ler do Firestore, buscando localmente:', e);
+            console.warn('[PTS Persistence] Erro ao ler do Firestore:', e);
         }
-
-        try {
-            if (typeof localStorage !== 'undefined') {
-                const local = localStorage.getItem(`${this.storageKeyPrefix}profile_${playerId}`);
-                if (local) {
-                    return new PlayerLearningProfile(playerId, JSON.parse(local));
-                }
-            }
-        } catch (e) {}
 
         return new PlayerLearningProfile(playerId);
     }
 
     /**
-     * Salva a configuração de Guilda
+     * Salva a configuração de Guilda diretamente no Firestore (sem cache local)
      */
     async saveGuildConfig(guildConfig) {
         if (!guildConfig || !guildConfig.guildId) return;
@@ -71,12 +56,6 @@ class PTSRepositories {
             if (typeof firebase !== 'undefined' && firebase.firestore) {
                 const db = firebase.firestore();
                 await db.collection('pts_guild_configs').doc(guildConfig.guildId).set(guildConfig, { merge: true });
-            }
-        } catch (e) {}
-
-        try {
-            if (typeof localStorage !== 'undefined') {
-                localStorage.setItem(`${this.storageKeyPrefix}guild_${guildConfig.guildId}`, JSON.stringify(guildConfig));
             }
         } catch (e) {}
     }

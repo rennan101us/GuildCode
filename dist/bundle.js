@@ -20,75 +20,57 @@ const fbApp = firebase.initializeApp(firebaseConfig);
 const fbAuth = firebase.auth();
 const fbDB = firebase.firestore();
 
-// Configurações avançadas de alta velocidade, persistência e bypass de bloqueadores de streaming
+// Configurações de rede: sem cache persistente local (IndexedDB) para evitar dados obsoletos ou resets de conta
 try {
     const firestoreSettings = {
         experimentalForceLongPolling: true,
-        cacheSizeBytes: firebase.firestore.CACHE_SIZE_UNLIMITED,
         merge: true
     };
 
-    if (typeof firebase.firestore.persistentMultipleTabManager === 'function') {
-        firestoreSettings.cache = firebase.firestore.persistentLocalCache({
-            tabManager: firebase.firestore.persistentMultipleTabManager()
-        });
+    if (typeof firebase.firestore.memoryLocalCache === 'function') {
+        firestoreSettings.cache = firebase.firestore.memoryLocalCache();
     }
 
     fbDB.settings(firestoreSettings);
-
-    if (typeof fbDB.enablePersistence === 'function' && !firestoreSettings.cache) {
-        fbDB.enablePersistence({ synchronizeTabs: true }).catch((err) => {
-            if (err.code !== 'failed-precondition' && err.code !== 'unimplemented') {
-                console.warn('[Firebase] Notice de persistência:', err.code);
-            }
-        });
-    }
 } catch (e) {
     // Configurações já aplicadas
 }
 
-console.log('[Firebase] Inicializado com sucesso e cache de alta velocidade ativado.');
+console.log('[Firebase] Inicializado em modo servidor direto (sem cache local persistente).');
 
 /* ═══════════════════════════════════════════════════════════════
-   STALE-WHILE-REVALIDATE (SWR) CACHE MANAGER
-   Acelera carregamento de dados em 0ms e sincroniza em background
+   PASS-THROUGH CACHE MANAGER (SEM CACHE LOCAL NO NAVEGADOR)
+   Mantém compatibilidade de interface sem salvar progresso/dados
+   de conta em localStorage ou memória obsoleta.
    ═══════════════════════════════════════════════════════════════ */
 class SWRCacheManager {
     constructor() {
         this.memoryCache = new Map();
         this.prefix = 'gc_swr_';
+        this.purgeLegacyUserCaches();
     }
 
-    get(key) {
-        if (!key) return null;
-        // 1. Memória rápida (0ms)
-        if (this.memoryCache.has(key)) {
-            return this.memoryCache.get(key);
-        }
-        // 2. LocalStorage persistente
+    purgeLegacyUserCaches() {
         try {
-            const raw = localStorage.getItem(this.prefix + key);
-            if (raw) {
-                const parsed = JSON.parse(raw);
-                this.memoryCache.set(key, parsed);
-                return parsed;
+            if (typeof localStorage === 'undefined') return;
+            const prefixesToPurge = ['gc_save_', 'gc_swr_', 'guildcode_pts_', 'gc_last_daily_backup_'];
+            const keysToRemove = [];
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k && prefixesToPurge.some(p => k.startsWith(p))) {
+                    keysToRemove.push(k);
+                }
             }
+            keysToRemove.forEach(k => localStorage.removeItem(k));
         } catch (e) {}
+    }
+
+    get(_key) {
         return null;
     }
 
-    set(key, data) {
-        if (!key || data === undefined) return;
-        this.memoryCache.set(key, data);
-        try {
-            localStorage.setItem(this.prefix + key, JSON.stringify(data));
-        } catch (e) {
-            // Em caso de quota excedida, limpa chaves antigas de swr
-            try {
-                this.pruneOldEntries();
-                localStorage.setItem(this.prefix + key, JSON.stringify(data));
-            } catch (err) {}
-        }
+    set(_key, _data) {
+        // Intencionalmente desativado: nenhum dado de conta/progresso é salvo no cache local
     }
 
     remove(key) {
@@ -100,64 +82,15 @@ class SWRCacheManager {
     }
 
     pruneOldEntries() {
-        try {
-            const keysToRemove = [];
-            for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (k && k.startsWith(this.prefix)) {
-                    keysToRemove.push(k);
-                }
-            }
-            keysToRemove.slice(0, 10).forEach(k => localStorage.removeItem(k));
-        } catch (e) {}
+        this.purgeLegacyUserCaches();
     }
 
-    /**
-     * Stale-While-Revalidate execution helper
-     * @param {string} key - Chave de identificação no cache
-     * @param {Function} fetcherFn - Função assíncrona que busca os dados atualizados no Firebase
-     * @param {Function} [onUpdateFn] - Callback invocado quando novos dados remotos chegam e são diferentes do cache
-     * @returns {Promise<any>} - Retorna os dados imediatos (do cache se existirem, ou do fetcher)
-     */
-    async fetchWithSWR(key, fetcherFn, onUpdateFn) {
-        const cached = this.get(key);
-
-        // Dispara a revalidação em segundo plano sem travar a interface
-        const revalidatePromise = (async () => {
-            try {
-                const freshData = await fetcherFn();
-                if (freshData !== null && freshData !== undefined) {
-                    const cachedStr = JSON.stringify(cached);
-                    const freshStr = JSON.stringify(freshData);
-                    
-                    // Se mudou ou não havia cache antes, salva e notifica
-                    if (cachedStr !== freshStr) {
-                        this.set(key, freshData);
-                        if (typeof onUpdateFn === 'function') {
-                            try { onUpdateFn(freshData); } catch (cbErr) {
-                                console.warn('[SWR] onUpdate callback notice:', cbErr);
-                            }
-                        }
-                    }
-                }
-                return freshData;
-            } catch (err) {
-                console.warn(`[SWR] Revalidation notice for key "${key}":`, err?.message || err);
-                return cached;
-            }
-        })();
-
-        // Se já tem cache, retorna imediatamente (0ms)
-        if (cached !== null) {
-            return cached;
-        }
-
-        // Se não tinha cache prévio, aguarda a requisição do servidor
-        return await revalidatePromise;
+    async fetchWithSWR(_key, fetcherFn, _onUpdateFn) {
+        return await fetcherFn();
     }
 }
 
-// Instância global do SWR Cache
+// Instância global (pass-through sem cache local)
 const swrCache = new SWRCacheManager();
 
 
@@ -177,6 +110,9 @@ class AuthManager {
         this.currentSessionId = this._getOrCreateLocalSessionId();
         this._sessionUnsubscribe = null;
         this.onConcurrentSessionTerminated = null;
+        this._lastServerProgress = {};
+        this._lastLoadSucceeded = false;
+        this._lastLoadUid = null;
     }
 
     _getOrCreateLocalSessionId() {
@@ -382,32 +318,20 @@ class AuthManager {
         }
     }
 
-    // ─── USER DATA (SWR INSTANT LOADING) ───
+    // ─── USER DATA (CARREGAMENTO DIRETO DO FIRESTORE, SEM CACHE LOCAL) ───
     async loadUserData() {
         if (!this.currentUser) return;
         const uid = this.currentUser.uid;
-        const cacheKey = `user_data_${uid}`;
-
-        // 1. Carrega imediatamente do SWR Cache se existir (0ms)
-        if (typeof swrCache !== 'undefined' && !this.userData) {
-            const cachedUser = swrCache.get(cacheKey);
-            if (cachedUser) {
-                this.userData = cachedUser;
-            }
-        }
 
         try {
             const docPromise = fbDB.collection('users').doc(uid).get();
-            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500));
+            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 15000));
             const doc = await Promise.race([docPromise, timeoutPromise]);
             const isMaster = this.isAdminEmail(this.currentUser.email);
 
             if (doc && doc.exists) {
                 const data = doc.data();
                 this.userData = data;
-                if (typeof swrCache !== 'undefined') {
-                    swrCache.set(cacheKey, data);
-                }
 
                 // Garante role: 'teacher' se for master email
                 if (isMaster && this.userData.role !== 'teacher') {
@@ -1245,37 +1169,146 @@ class AuthManager {
         return true;
     }
 
+    // ─── GUARDA DE NÃO-REGRESSÃO PARA PROTEÇÃO CONTRA RESET DE CONTA ───
+    _mergeNonRegressiveProgress(prev, next) {
+        if (!prev || typeof prev !== 'object') return next;
+        if (!next || typeof next !== 'object') return prev;
+
+        const merged = { ...next };
+
+        const prevLevel = Number(prev.level || 1);
+        const nextLevel = Number(next.level || 1);
+        merged.level = Math.max(prevLevel, nextLevel);
+
+        const prevXp = Number(prev.xp || 0);
+        const nextXp = Number(next.xp || 0);
+        if (merged.level === prevLevel && nextXp < prevXp) {
+            merged.xp = prevXp;
+        }
+
+        if (prev.introCompleted) merged.introCompleted = true;
+        if (prev.onboardingCompleted) merged.onboardingCompleted = true;
+        if (prev.initialized) merged.initialized = true;
+
+        // Preserva todos os capítulos já concluídos ou em andamento
+        const prevChapters = (prev.chapters && typeof prev.chapters === 'object') ? prev.chapters : {};
+        const nextChapters = (next.chapters && typeof next.chapters === 'object') ? next.chapters : {};
+        const mergedChapters = { ...prevChapters, ...nextChapters };
+        Object.keys(prevChapters).forEach(chId => {
+            const pCh = prevChapters[chId];
+            const nCh = mergedChapters[chId];
+            if (pCh && typeof pCh === 'object') {
+                const combined = { ...pCh, ...(nCh && typeof nCh === 'object' ? nCh : {}) };
+                if (pCh.completed) combined.completed = true;
+                Object.keys(pCh).forEach(stepKey => {
+                    if (pCh[stepKey] === true) combined[stepKey] = true;
+                });
+                mergedChapters[chId] = combined;
+            }
+        });
+        merged.chapters = mergedChapters;
+
+        // Preserva desbloqueios de capítulos (união sem regressão)
+        const prevUnlocks = Array.isArray(prev.chapterUnlocks) ? prev.chapterUnlocks : [];
+        const nextUnlocks = Array.isArray(next.chapterUnlocks) ? next.chapterUnlocks : [];
+        if (prevUnlocks.length > 0 || nextUnlocks.length > 0) {
+            merged.chapterUnlocks = Array.from(new Set([...prevUnlocks, ...nextUnlocks]));
+        }
+
+        // Preserva bosses derrotados
+        if (prev.bossesDefeated && typeof prev.bossesDefeated === 'object') {
+            merged.bossesDefeated = {
+                ...prev.bossesDefeated,
+                ...(next.bossesDefeated && typeof next.bossesDefeated === 'object' ? next.bossesDefeated : {})
+            };
+        }
+
+        // Preserva câmaras do Abismo concluídas
+        if (prev.abyss && typeof prev.abyss === 'object') {
+            const nextAbyss = (next.abyss && typeof next.abyss === 'object') ? next.abyss : {};
+            const sameSeason = !prev.abyss.seasonCycle || !nextAbyss.seasonCycle || prev.abyss.seasonCycle === nextAbyss.seasonCycle;
+            if (sameSeason) {
+                merged.abyss = {
+                    ...prev.abyss,
+                    ...nextAbyss,
+                    completedChambers: {
+                        ...(prev.abyss.completedChambers || {}),
+                        ...(nextAbyss.completedChambers || {})
+                    },
+                    claimedRewards: {
+                        ...(prev.abyss.claimedRewards || {}),
+                        ...(nextAbyss.claimedRewards || {})
+                    }
+                };
+            }
+        }
+
+        return merged;
+    }
+
     // ─── FIRESTORE: SAVE/LOAD PROGRESS ───
-    async saveProgress(gameState, targetUid = null) {
+    async saveProgress(gameState, targetUid = null, options = {}) {
         const uid = targetUid || this.currentUser?.uid;
-        if (!uid) return;
+        if (!uid || !gameState || typeof gameState !== 'object') return false;
+
+        const isSelf = !targetUid || (this.currentUser && this.currentUser.uid === targetUid);
+        const allowOverride = !!(options && options.allowOverride);
+        let stateToPersist = gameState;
+
+        if (isSelf && !allowOverride && this._lastServerProgress[uid]) {
+            const prev = this._lastServerProgress[uid];
+            const prevHasProgress = (
+                Number(prev.level || 1) > 1 ||
+                Number(prev.xp || 0) > 0 ||
+                (prev.chapters && Object.keys(prev.chapters).length > 0) ||
+                !!prev.introCompleted
+            );
+            const nextLooksBlank = (
+                Number(gameState.level || 1) <= 1 &&
+                Number(gameState.xp || 0) === 0 &&
+                (!gameState.chapters || Object.keys(gameState.chapters).length === 0) &&
+                !gameState.introCompleted
+            );
+            if (prevHasProgress && nextLooksBlank) {
+                console.error('[Auth] BLOCKED regressive saveProgress attempt: refusing to overwrite existing progress with blank state.');
+                return false;
+            }
+            stateToPersist = this._mergeNonRegressiveProgress(prev, gameState);
+        }
+
         try {
-            if (!targetUid || (this.currentUser && this.currentUser.uid === targetUid)) {
-                if (this.userData) {
-                    this.userData.gameProgress = gameState;
-                }
-                if (typeof swrCache !== 'undefined') {
-                    swrCache.set(`user_data_${uid}`, this.userData);
-                }
+            if (isSelf && this.userData) {
+                this.userData.gameProgress = stateToPersist;
             }
             await fbDB.collection('users').doc(uid).set({
-                gameProgress: gameState,
+                gameProgress: stateToPersist,
                 lastPlayed: firebase.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
+
+            try {
+                this._lastServerProgress[uid] = JSON.parse(JSON.stringify(stateToPersist));
+            } catch (_) {
+                this._lastServerProgress[uid] = { ...stateToPersist };
+            }
+            return true;
         } catch (e) { 
             console.warn('[Auth] saveProgress failed:', e); 
+            return false;
         }
     }
 
     async loadProgress() {
         if (!this.currentUser) return null;
         const uid = this.currentUser.uid;
+        this._lastLoadSucceeded = false;
+        this._lastLoadUid = uid;
 
-        // 1. Busca do Firestore diretamente com timeout rápido e controlado (4.5s)
+        // Busca direta no Firestore (servidor) sem cache local
         try {
             const docPromise = fbDB.collection('users').doc(uid).get();
-            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 4500));
+            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 15000));
             const doc = await Promise.race([docPromise, timeoutPromise]);
+            this._lastLoadSucceeded = true;
             if (doc && doc.exists) {
                 const data = doc.data();
                 if (data) {
@@ -1283,9 +1316,6 @@ class AuthManager {
                         this.userData = { ...this.userData, ...data };
                     } else {
                         this.userData = data;
-                    }
-                    if (typeof swrCache !== 'undefined') {
-                        swrCache.set(`user_data_${uid}`, this.userData);
                     }
                     
                     let progress = data.gameProgress || {};
@@ -1470,26 +1500,21 @@ class AuthManager {
                         }
                     }
 
+                    try {
+                        this._lastServerProgress[uid] = JSON.parse(JSON.stringify(progress));
+                    } catch (_) {
+                        this._lastServerProgress[uid] = { ...progress };
+                    }
+
                     return progress;
                 }
             }
+            return null;
         } catch (e) { 
-            console.warn('[Auth] loadProgress Firestore fetch notice/timeout:', e); 
+            this._lastLoadSucceeded = false;
+            console.warn('[Auth] loadProgress Firestore fetch error/timeout:', e); 
+            throw e;
         }
-
-        // 2. Fallback para cache em memória ou SWR
-        if (typeof swrCache !== 'undefined') {
-            const cachedUser = swrCache.get(`user_data_${uid}`);
-            if (cachedUser && cachedUser.gameProgress) {
-                return cachedUser.gameProgress;
-            }
-        }
-
-        if (this.userData && this.userData.gameProgress) {
-            return this.userData.gameProgress;
-        }
-
-        return null;
     }
 
     async updateDisplayName(newName) {
@@ -1637,14 +1662,14 @@ class AuthManager {
             if (!data || !data.gameProgress) throw new Error('Dados do snapshot estão corrompidos ou incompletos.');
 
             // Atualiza o documento principal do usuário (suportando restauração pelo professor para outro targetUid)
-            await this.saveProgress(data.gameProgress, uid);
+            await this.saveProgress(data.gameProgress, uid, { allowOverride: true });
 
             // Atualiza o estado em memória da engine se for o próprio usuário autenticado
             const activeEngine = (typeof app !== 'undefined' && app.engine) || (typeof window !== 'undefined' && window.engine) || (typeof engine !== 'undefined' ? engine : null);
             if (this.currentUser && this.currentUser.uid === uid && activeEngine) {
                 activeEngine.state = { ...activeEngine.getDefaultState(), ...activeEngine._sanitizeState(data.gameProgress) };
-                if (typeof activeEngine.save === 'function') activeEngine.save();
-                try { localStorage.setItem(`gc_save_${uid}`, JSON.stringify(activeEngine.state)); } catch (e) {}
+                activeEngine._cloudLoaded = true;
+                activeEngine._cloudUid = uid;
             }
 
             return {
@@ -3284,7 +3309,10 @@ if (typeof module !== 'undefined' && module.exports) {
 class GameEngine {
     constructor() {
         this.state = this.getDefaultState();
-        this.load();
+        this._cloudLoaded = false;
+        this._cloudUid = null;
+        this._saveInFlight = null;
+        this._savePending = false;
     }
 
     getDefaultState() {
@@ -3565,46 +3593,24 @@ class GameEngine {
     }
 
     load() {
-        // Carrega do cache da sessão atual
-        if (typeof authManager !== 'undefined' && typeof authManager.getCurrentUser === 'function' && authManager.getCurrentUser()) {
-            const uid = authManager.getCurrentUser().uid;
-            try {
-                const raw = localStorage.getItem(`gc_save_${uid}`);
-                if (raw) {
-                    const parsed = JSON.parse(raw);
-                    if (parsed && typeof parsed === 'object') {
-                        this.state = { ...this.getDefaultState(), ...parsed };
-                        return true;
-                    }
-                }
-            } catch (e) {
-                console.warn('[Engine] Cache load error:', e);
-            }
-        }
+        // Cache local desativado: o progresso do usuário é carregado exclusivamente do Firestore
         return false;
     }
 
     save() {
         this.state = this._sanitizeState(this.state);
-        
-        // Cache isolado por UID do usuário logado (evita qualquer conflito entre contas diferentes no mesmo navegador)
-        if (typeof authManager !== 'undefined' && typeof authManager.getCurrentUser === 'function' && authManager.getCurrentUser()) {
-            const uid = authManager.getCurrentUser().uid;
-            try {
-                localStorage.setItem(`gc_save_${uid}`, JSON.stringify(this.state));
-            } catch (e) {
-                console.warn('[Engine] Cache save error:', e);
-            }
-        }
 
-        // Sincronização direta e prioritária na nuvem (Firebase Firestore)
+        // Sem cache local: grava imediatamente no Firestore apenas quando uma ação importante ocorre
         if (typeof authManager !== 'undefined' && typeof authManager.isSignedIn === 'function' && authManager.isSignedIn()) {
-            this.saveToCloud();
+            this.saveToCloud(true);
         }
     }
 
     resetGame() {
         // Apenas redefine o estado em memória da sessão local do navegador, NUNCA apaga da nuvem no logout
+        this._cloudLoaded = false;
+        this._cloudUid = null;
+        this._savePending = false;
         this.state = this.getDefaultState();
     }
 
@@ -3691,7 +3697,6 @@ class GameEngine {
 
     setNotepad(text) {
         this.state.notepad = String(text || "");
-        this.save();
     }
 
     isOnboardingCompleted() {
@@ -3983,7 +3988,6 @@ class GameEngine {
         }
         if (!this.state.seenArtifactIds.includes(artifactId)) {
             this.state.seenArtifactIds.push(artifactId);
-            this.save();
             return true;
         }
         return false;
@@ -4017,9 +4021,6 @@ class GameEngine {
                 this.state.seenAbyssFloors.push(i);
                 changed = true;
             }
-        }
-        if (changed) {
-            this.save();
         }
         return changed;
     }
@@ -4280,7 +4281,6 @@ class GameEngine {
         if (typeof authManager !== 'undefined' && (authManager.isTeacher() || authManager.isAdmin())) {
             if (this.state.tokens === undefined || this.state.tokens === null) {
                 this.state.tokens = 9999;
-                this.save();
             }
         }
         return this.state.tokens !== undefined ? this.state.tokens : 0;
@@ -4907,47 +4907,40 @@ class GameEngine {
 
     setScreen(screen) {
         this.state.currentScreen = screen;
-        this.save();
     }
 
     setCurrentChapter(chapterId) {
         this.state.currentChapter = chapterId;
         this.state.chapterStep = 0;
-        this.save();
     }
 
     setCurrentActivity(activityIndex) {
         this.state.currentActivity = activityIndex;
-        this.save();
     }
 
-    // ─── FIRESTORE SYNC (AUTORIDADE MÁXIMA DA CONTA) ───
+    // ─── FIRESTORE SYNC (AUTORIDADE MÁXIMA DA CONTA — SEM CACHE LOCAL) ───
     async loadFromCloud() {
         if (typeof authManager === 'undefined' || !authManager.isSignedIn()) {
+            this._cloudLoaded = false;
+            this._cloudUid = null;
             return false;
         }
 
         const uid = authManager.getCurrentUser()?.uid;
-        if (!uid) return false;
+        if (!uid) {
+            this._cloudLoaded = false;
+            this._cloudUid = null;
+            return false;
+        }
 
-        // 1. Carrega imediatamente do cache local para resposta visual instantânea (0ms)
-        let localCandidate = null;
-        try {
-            const raw = localStorage.getItem(`gc_save_${uid}`);
-            if (raw) {
-                const parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === 'object') {
-                    localCandidate = parsed;
-                    // Se o estado atual ainda não tem dados sólidos, usa o local provisoriamente
-                    if (!this.state || (!this.state.xp && this.state.level <= 1 && !this.state.introCompleted)) {
-                        this.state = { ...this.getDefaultState(), ...this._sanitizeState(parsed) };
-                    }
-                }
-            }
-        } catch (e) {}
+        // Remove qualquer resquício legado de cache local deste usuário
+        try { localStorage.removeItem(`gc_save_${uid}`); } catch (e) {}
+
+        this._cloudLoaded = false;
+        this._cloudUid = null;
 
         try {
-            // 2. Busca os dados mais atualizados do Firestore
+            // Busca os dados mais atualizados diretamente do Firestore
             const cloudData = await authManager.loadProgress();
             
             const hasCloudProgress = cloudData && typeof cloudData === 'object' && (
@@ -4963,33 +4956,18 @@ class GameEngine {
             );
 
             if (hasCloudProgress) {
-                // Nuvem contém progresso legítimo: mescla com segurança
                 this.state = { ...this.getDefaultState(), ...this._sanitizeState(cloudData) };
                 this.state.initialized = true;
                 this.state.introCompleted = !!cloudData.introCompleted;
                 this.state.onboardingCompleted = !!cloudData.onboardingCompleted;
-                
-                // Atualiza cache local sincronizado
-                try { localStorage.setItem(`gc_save_${uid}`, JSON.stringify(this.state)); } catch (e) {}
-                return true;
-            } else if (localCandidate && (
-                localCandidate.level > 1 || 
-                localCandidate.introCompleted || 
-                localCandidate.xp > 0 || 
-                (localCandidate.chapters && Object.keys(localCandidate.chapters).length > 0)
-            )) {
-                // Caso a nuvem não possua progresso gravado ainda (ex: primeira sincronização pós-cadastro ou offline anterior)
-                // mas exista progresso legítimo no cache local deste UID:
-                this.state = { ...this.getDefaultState(), ...this._sanitizeState(localCandidate) };
-                this.state.initialized = true;
-                await this.saveToCloud(true); // Sobe imediatamente para o Firestore
+                this._cloudLoaded = true;
+                this._cloudUid = uid;
                 return true;
             } else {
-                // 3. AUTO-HEAL INTELIGENTE: Verifica se existem snapshots de backup na subcoleção do usuário
+                // AUTO-HEAL INTELIGENTE: Verifica se existem snapshots de backup na subcoleção do usuário
                 try {
                     const snapshots = await authManager.getProgressSnapshots(uid);
                     if (snapshots && snapshots.length > 0) {
-                        // Encontra o snapshot com maior progresso ou mais recente
                         const bestSnapshotMeta = snapshots.find(s => s.gameProgress && (s.level > 1 || s.xp > 0 || s.completedChaptersCount > 0)) || snapshots[0];
                         if (bestSnapshotMeta && bestSnapshotMeta.id) {
                             console.log('[Engine] Auto-Heal: Snapshot detectado para conta zerada. Restaurando:', bestSnapshotMeta.id);
@@ -5003,7 +4981,8 @@ class GameEngine {
                                     snapshotDate: bestSnapshotMeta.createdAt || new Date(bestSnapshotMeta.createdTimestamp),
                                     trigger: bestSnapshotMeta.trigger
                                 };
-                                try { localStorage.setItem(`gc_save_${uid}`, JSON.stringify(this.state)); } catch (e) {}
+                                this._cloudLoaded = true;
+                                this._cloudUid = uid;
                                 return true;
                             }
                         }
@@ -5012,64 +4991,59 @@ class GameEngine {
                     console.warn('[Engine] Auto-Heal snapshot check notice:', autoHealErr);
                 }
 
-                // Conta nova sem progresso anterior
-                if (!this.state || (!this.state.introCompleted && !this.state.xp && this.state.level <= 1)) {
-                    this.state = this.getDefaultState();
-                    const userName = authManager.getDisplayName();
-                    if (userName) {
-                        this.state.playerName = userName;
-                    }
+                // Conta nova sem progresso anterior confirmado pelo servidor
+                this.state = this.getDefaultState();
+                const userName = authManager.getDisplayName();
+                if (userName) {
+                    this.state.playerName = userName;
                 }
+                this._cloudLoaded = true;
+                this._cloudUid = uid;
                 return false;
             }
         } catch (e) {
-            console.warn('[Engine] Cloud load fallback to local storage:', e);
-            if (localCandidate) {
-                this.state = { ...this.getDefaultState(), ...this._sanitizeState(localCandidate) };
-                return true;
-            }
+            // Falha ao carregar do servidor: mantém _cloudLoaded = false para BLOQUEAR qualquer gravação que sobrescreveria a conta
+            this._cloudLoaded = false;
+            this._cloudUid = null;
+            console.error('[Engine] Falha ao carregar progresso do Firestore. Gravações bloqueadas para evitar reset de conta:', e);
             return false;
         }
     }
 
-    async saveToCloud(immediate = false) {
-        if (typeof authManager === 'undefined' || !authManager.isSignedIn()) return;
+    async saveToCloud(_immediate = true) {
+        if (typeof authManager === 'undefined' || !authManager.isSignedIn()) return false;
         const uid = authManager.getCurrentUser()?.uid;
-        
-        // 1. Atualização ultra-rápida no cache local imediato
-        if (uid) {
-            try {
-                localStorage.setItem(`gc_save_${uid}`, JSON.stringify(this.state));
-            } catch (e) {}
+        if (!uid) return false;
+
+        // Trava crítica de segurança: nunca grava no Firestore se o progresso do servidor ainda não foi carregado para este UID
+        if (!this._cloudLoaded || this._cloudUid !== uid) {
+            console.warn('[Engine] saveToCloud bloqueado: progresso do servidor ainda não carregado com segurança para este usuário.');
+            return false;
         }
 
-        // 2. Se for imediato, cancela o debounce pendente e salva agora
-        if (immediate) {
-            if (this._saveDebounceTimer) {
-                clearTimeout(this._saveDebounceTimer);
-                this._saveDebounceTimer = null;
-            }
-            try {
-                await authManager.saveProgress(this._sanitizeState(this.state));
-            } catch (e) {
-                console.warn('[Engine] Cloud immediate save failed:', e);
-            }
-            return;
+        // Se já há uma gravação em andamento, marca para enviar o estado mais recente assim que terminar (sem timers periódicos)
+        if (this._saveInFlight) {
+            this._savePending = true;
+            return this._saveInFlight;
         }
 
-        // 3. Debounce inteligente (400ms) para consolidar múltiplos ganhos de XP/tokens em uma única gravação
-        if (this._saveDebounceTimer) {
-            clearTimeout(this._saveDebounceTimer);
-        }
-
-        this._saveDebounceTimer = setTimeout(async () => {
-            this._saveDebounceTimer = null;
+        this._saveInFlight = (async () => {
             try {
                 await authManager.saveProgress(this._sanitizeState(this.state));
+                while (this._savePending && this._cloudLoaded && this._cloudUid === uid) {
+                    this._savePending = false;
+                    await authManager.saveProgress(this._sanitizeState(this.state));
+                }
+                return true;
             } catch (e) {
-                console.warn('[Engine] Cloud debounced save failed:', e);
+                console.warn('[Engine] Cloud save failed:', e);
+                return false;
+            } finally {
+                this._saveInFlight = null;
             }
-        }, 400);
+        })();
+
+        return this._saveInFlight;
     }
 }
 
@@ -40510,7 +40484,7 @@ class PTSRepositories {
     }
 
     /**
-     * Salva o perfil do jogador no Firestore com fallback em LocalStorage
+     * Salva o perfil do jogador diretamente no Firestore (sem cache local)
      */
     async savePlayerProfile(profile) {
         if (!profile || !profile.playerId) return;
@@ -40522,18 +40496,12 @@ class PTSRepositories {
                 await db.collection('pts_player_profiles').doc(profile.playerId).set(data, { merge: true });
             }
         } catch (e) {
-            console.warn('[PTS Persistence] Erro ao salvar no Firestore, usando fallback local:', e);
+            console.warn('[PTS Persistence] Erro ao salvar no Firestore:', e);
         }
-
-        try {
-            if (typeof localStorage !== 'undefined') {
-                localStorage.setItem(`${this.storageKeyPrefix}profile_${profile.playerId}`, JSON.stringify(data));
-            }
-        } catch (e) {}
     }
 
     /**
-     * Carrega o perfil de aprendizagem do jogador
+     * Carrega o perfil de aprendizagem do jogador diretamente do Firestore (sem cache local)
      */
     async loadPlayerProfile(playerId) {
         if (!playerId) return new PlayerLearningProfile('guest');
@@ -40547,23 +40515,14 @@ class PTSRepositories {
                 }
             }
         } catch (e) {
-            console.warn('[PTS Persistence] Erro ao ler do Firestore, buscando localmente:', e);
+            console.warn('[PTS Persistence] Erro ao ler do Firestore:', e);
         }
-
-        try {
-            if (typeof localStorage !== 'undefined') {
-                const local = localStorage.getItem(`${this.storageKeyPrefix}profile_${playerId}`);
-                if (local) {
-                    return new PlayerLearningProfile(playerId, JSON.parse(local));
-                }
-            }
-        } catch (e) {}
 
         return new PlayerLearningProfile(playerId);
     }
 
     /**
-     * Salva a configuração de Guilda
+     * Salva a configuração de Guilda diretamente no Firestore (sem cache local)
      */
     async saveGuildConfig(guildConfig) {
         if (!guildConfig || !guildConfig.guildId) return;
@@ -40572,12 +40531,6 @@ class PTSRepositories {
             if (typeof firebase !== 'undefined' && firebase.firestore) {
                 const db = firebase.firestore();
                 await db.collection('pts_guild_configs').doc(guildConfig.guildId).set(guildConfig, { merge: true });
-            }
-        } catch (e) {}
-
-        try {
-            if (typeof localStorage !== 'undefined') {
-                localStorage.setItem(`${this.storageKeyPrefix}guild_${guildConfig.guildId}`, JSON.stringify(guildConfig));
             }
         } catch (e) {}
     }
@@ -64191,8 +64144,7 @@ class GuildCodeApp {
                 this.listenToCustomMapPositions();
                 this.listenToCrystalRewards();
 
-                // Carrega imediatamente o cache local do usuário logado para renderização instantânea
-                this.engine.load();
+                // Carrega tema visual sem ler progresso do cache local (progresso vem exclusivamente do Firestore)
                 this.loadTheme();
 
                 updateLoadingText('Entrando na Guilda', true);
@@ -65947,9 +65899,7 @@ class GuildCodeApp {
         this.closeSettings();
         const delBackdrop = document.getElementById("modal-delete-account");
         if (delBackdrop) delBackdrop.classList.add("hidden");
-        try {
-            await this.engine.saveToCloud();
-        } catch (e) {}
+        // Não grava estado no logout: ações importantes já foram salvas diretamente no Firestore no momento em que ocorreram
         this.engine.resetGame();
         if (typeof partyManager !== 'undefined') {
             partyManager.resetPartySession();
@@ -66075,55 +66025,21 @@ class GuildCodeApp {
         return map[code] || 'Erro ao autenticar.';
     }
 
-    // ─── AGENDADOR DE PONTO DIÁRIO AUTOMÁTICO (00:00 COM TIMESTAMP) ───
+    // ─── AGENDADOR PERIÓDICO DESATIVADO (PERSISTÊNCIA APENAS POR AÇÃO) ───
     initDailyProgressBackupScheduler() {
-        if (this._dailyBackupTimer) clearTimeout(this._dailyBackupTimer);
-        if (this._dailyBackupCheckInterval) clearInterval(this._dailyBackupCheckInterval);
-
-        // Verifica imediatamente se o ponto do dia atual já foi criado
-        this.checkDailyProgressSnapshot();
-
-        // Agenda timeout preciso para a próxima meia-noite (00:00:00 local)
-        const scheduleNextMidnight = () => {
-            const now = new Date();
-            const tomorrowMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 500);
-            const msUntilMidnight = tomorrowMidnight.getTime() - now.getTime();
-
-            this._dailyBackupTimer = setTimeout(() => {
-                this.checkDailyProgressSnapshot();
-                scheduleNextMidnight();
-            }, msUntilMidnight);
-        };
-
-        scheduleNextMidnight();
-
-        // Intervalo periódico de contingência a cada 15 minutos para caso de hibernação/aba em segundo plano
-        this._dailyBackupCheckInterval = setInterval(() => {
-            this.checkDailyProgressSnapshot();
-        }, 15 * 60 * 1000);
+        if (this._dailyBackupTimer) {
+            clearTimeout(this._dailyBackupTimer);
+            this._dailyBackupTimer = null;
+        }
+        if (this._dailyBackupCheckInterval) {
+            clearInterval(this._dailyBackupCheckInterval);
+            this._dailyBackupCheckInterval = null;
+        }
     }
 
     async checkDailyProgressSnapshot() {
-        if (typeof authManager === 'undefined' || !authManager.isSignedIn() || !authManager.currentUser) return;
-        const uid = authManager.currentUser.uid;
-        if (!uid) return;
-
-        const todayKey = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-        const storageKey = `gc_last_daily_backup_${uid}`;
-        const lastBackupDate = localStorage.getItem(storageKey);
-
-        if (lastBackupDate !== todayKey) {
-            try {
-                const currentState = (this.engine && this.engine.state) ? this.engine.state : null;
-                const snapId = await authManager.createProgressSnapshot('daily_midnight_auto', currentState);
-                if (snapId) {
-                    localStorage.setItem(storageKey, todayKey);
-                    console.log(`[App] Ponto de restauração diário automático criado com sucesso (${todayKey}):`, snapId);
-                }
-            } catch (e) {
-                console.warn('[App] Erro ao registrar ponto diário automático:', e);
-            }
-        }
+        // Desativado: nenhum backup periódico por tempo ou marcação em localStorage
+        return null;
     }
 
 }
@@ -66284,25 +66200,7 @@ bindGlobalEvents() {
             };
         });
 
-        // ─── PERSISTÊNCIA CRÍTICA: Salva imediatamente ao fechar, trocar de aba ou recarregar ───
-        window.addEventListener('beforeunload', () => {
-            if (this.engine) {
-                this.engine.save();
-                this.engine.saveToCloud(true);
-            }
-        });
-        window.addEventListener('pagehide', () => {
-            if (this.engine) {
-                this.engine.save();
-                this.engine.saveToCloud(true);
-            }
-        });
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden' && this.engine) {
-                this.engine.save();
-                this.engine.saveToCloud(true);
-            }
-        });
+        // Persistência é acionada exclusivamente por ações importantes do jogador (sem saves automáticos ao trocar/fechar aba)
     }
 
     createClickRipple(x, y) {

@@ -94,8 +94,7 @@ class GuildCodeApp {
                 this.listenToCustomMapPositions();
                 this.listenToCrystalRewards();
 
-                // Carrega imediatamente o cache local do usuário logado para renderização instantânea
-                this.engine.load();
+                // Carrega tema visual sem ler progresso do cache local (progresso vem exclusivamente do Firestore)
                 this.loadTheme();
 
                 updateLoadingText('Entrando na Guilda', true);
@@ -1850,9 +1849,7 @@ class GuildCodeApp {
         this.closeSettings();
         const delBackdrop = document.getElementById("modal-delete-account");
         if (delBackdrop) delBackdrop.classList.add("hidden");
-        try {
-            await this.engine.saveToCloud();
-        } catch (e) {}
+        // Não grava estado no logout: ações importantes já foram salvas diretamente no Firestore no momento em que ocorreram
         this.engine.resetGame();
         if (typeof partyManager !== 'undefined') {
             partyManager.resetPartySession();
@@ -1978,55 +1975,21 @@ class GuildCodeApp {
         return map[code] || 'Erro ao autenticar.';
     }
 
-    // ─── AGENDADOR DE PONTO DIÁRIO AUTOMÁTICO (00:00 COM TIMESTAMP) ───
+    // ─── AGENDADOR PERIÓDICO DESATIVADO (PERSISTÊNCIA APENAS POR AÇÃO) ───
     initDailyProgressBackupScheduler() {
-        if (this._dailyBackupTimer) clearTimeout(this._dailyBackupTimer);
-        if (this._dailyBackupCheckInterval) clearInterval(this._dailyBackupCheckInterval);
-
-        // Verifica imediatamente se o ponto do dia atual já foi criado
-        this.checkDailyProgressSnapshot();
-
-        // Agenda timeout preciso para a próxima meia-noite (00:00:00 local)
-        const scheduleNextMidnight = () => {
-            const now = new Date();
-            const tomorrowMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 500);
-            const msUntilMidnight = tomorrowMidnight.getTime() - now.getTime();
-
-            this._dailyBackupTimer = setTimeout(() => {
-                this.checkDailyProgressSnapshot();
-                scheduleNextMidnight();
-            }, msUntilMidnight);
-        };
-
-        scheduleNextMidnight();
-
-        // Intervalo periódico de contingência a cada 15 minutos para caso de hibernação/aba em segundo plano
-        this._dailyBackupCheckInterval = setInterval(() => {
-            this.checkDailyProgressSnapshot();
-        }, 15 * 60 * 1000);
+        if (this._dailyBackupTimer) {
+            clearTimeout(this._dailyBackupTimer);
+            this._dailyBackupTimer = null;
+        }
+        if (this._dailyBackupCheckInterval) {
+            clearInterval(this._dailyBackupCheckInterval);
+            this._dailyBackupCheckInterval = null;
+        }
     }
 
     async checkDailyProgressSnapshot() {
-        if (typeof authManager === 'undefined' || !authManager.isSignedIn() || !authManager.currentUser) return;
-        const uid = authManager.currentUser.uid;
-        if (!uid) return;
-
-        const todayKey = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-        const storageKey = `gc_last_daily_backup_${uid}`;
-        const lastBackupDate = localStorage.getItem(storageKey);
-
-        if (lastBackupDate !== todayKey) {
-            try {
-                const currentState = (this.engine && this.engine.state) ? this.engine.state : null;
-                const snapId = await authManager.createProgressSnapshot('daily_midnight_auto', currentState);
-                if (snapId) {
-                    localStorage.setItem(storageKey, todayKey);
-                    console.log(`[App] Ponto de restauração diário automático criado com sucesso (${todayKey}):`, snapId);
-                }
-            } catch (e) {
-                console.warn('[App] Erro ao registrar ponto diário automático:', e);
-            }
-        }
+        // Desativado: nenhum backup periódico por tempo ou marcação em localStorage
+        return null;
     }
 
 }

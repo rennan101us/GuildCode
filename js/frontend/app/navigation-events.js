@@ -149,25 +149,7 @@ bindGlobalEvents() {
             };
         });
 
-        // ─── PERSISTÊNCIA CRÍTICA: Salva imediatamente ao fechar, trocar de aba ou recarregar ───
-        window.addEventListener('beforeunload', () => {
-            if (this.engine) {
-                this.engine.save();
-                this.engine.saveToCloud(true);
-            }
-        });
-        window.addEventListener('pagehide', () => {
-            if (this.engine) {
-                this.engine.save();
-                this.engine.saveToCloud(true);
-            }
-        });
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden' && this.engine) {
-                this.engine.save();
-                this.engine.saveToCloud(true);
-            }
-        });
+        // Persistência é acionada exclusivamente por ações importantes do jogador (sem saves automáticos ao trocar/fechar aba)
     }
 
     createClickRipple(x, y) {

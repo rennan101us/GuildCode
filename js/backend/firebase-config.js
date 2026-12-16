@@ -19,75 +19,57 @@ const fbApp = firebase.initializeApp(firebaseConfig);
 const fbAuth = firebase.auth();
 const fbDB = firebase.firestore();
 
-// Configurações avançadas de alta velocidade, persistência e bypass de bloqueadores de streaming
+// Configurações de rede: sem cache persistente local (IndexedDB) para evitar dados obsoletos ou resets de conta
 try {
     const firestoreSettings = {
         experimentalForceLongPolling: true,
-        cacheSizeBytes: firebase.firestore.CACHE_SIZE_UNLIMITED,
         merge: true
     };
 
-    if (typeof firebase.firestore.persistentMultipleTabManager === 'function') {
-        firestoreSettings.cache = firebase.firestore.persistentLocalCache({
-            tabManager: firebase.firestore.persistentMultipleTabManager()
-        });
+    if (typeof firebase.firestore.memoryLocalCache === 'function') {
+        firestoreSettings.cache = firebase.firestore.memoryLocalCache();
     }
 
     fbDB.settings(firestoreSettings);
-
-    if (typeof fbDB.enablePersistence === 'function' && !firestoreSettings.cache) {
-        fbDB.enablePersistence({ synchronizeTabs: true }).catch((err) => {
-            if (err.code !== 'failed-precondition' && err.code !== 'unimplemented') {
-                console.warn('[Firebase] Notice de persistência:', err.code);
-            }
-        });
-    }
 } catch (e) {
     // Configurações já aplicadas
 }
 
-console.log('[Firebase] Inicializado com sucesso e cache de alta velocidade ativado.');
+console.log('[Firebase] Inicializado em modo servidor direto (sem cache local persistente).');
 
 /* ═══════════════════════════════════════════════════════════════
-   STALE-WHILE-REVALIDATE (SWR) CACHE MANAGER
-   Acelera carregamento de dados em 0ms e sincroniza em background
+   PASS-THROUGH CACHE MANAGER (SEM CACHE LOCAL NO NAVEGADOR)
+   Mantém compatibilidade de interface sem salvar progresso/dados
+   de conta em localStorage ou memória obsoleta.
    ═══════════════════════════════════════════════════════════════ */
 class SWRCacheManager {
     constructor() {
         this.memoryCache = new Map();
         this.prefix = 'gc_swr_';
+        this.purgeLegacyUserCaches();
     }
 
-    get(key) {
-        if (!key) return null;
-        // 1. Memória rápida (0ms)
-        if (this.memoryCache.has(key)) {
-            return this.memoryCache.get(key);
-        }
-        // 2. LocalStorage persistente
+    purgeLegacyUserCaches() {
         try {
-            const raw = localStorage.getItem(this.prefix + key);
-            if (raw) {
-                const parsed = JSON.parse(raw);
-                this.memoryCache.set(key, parsed);
-                return parsed;
+            if (typeof localStorage === 'undefined') return;
+            const prefixesToPurge = ['gc_save_', 'gc_swr_', 'guildcode_pts_', 'gc_last_daily_backup_'];
+            const keysToRemove = [];
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k && prefixesToPurge.some(p => k.startsWith(p))) {
+                    keysToRemove.push(k);
+                }
             }
+            keysToRemove.forEach(k => localStorage.removeItem(k));
         } catch (e) {}
+    }
+
+    get(_key) {
         return null;
     }
 
-    set(key, data) {
-        if (!key || data === undefined) return;
-        this.memoryCache.set(key, data);
-        try {
-            localStorage.setItem(this.prefix + key, JSON.stringify(data));
-        } catch (e) {
-            // Em caso de quota excedida, limpa chaves antigas de swr
-            try {
-                this.pruneOldEntries();
-                localStorage.setItem(this.prefix + key, JSON.stringify(data));
-            } catch (err) {}
-        }
+    set(_key, _data) {
+        // Intencionalmente desativado: nenhum dado de conta/progresso é salvo no cache local
     }
 
     remove(key) {
@@ -99,64 +81,15 @@ class SWRCacheManager {
     }
 
     pruneOldEntries() {
-        try {
-            const keysToRemove = [];
-            for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (k && k.startsWith(this.prefix)) {
-                    keysToRemove.push(k);
-                }
-            }
-            keysToRemove.slice(0, 10).forEach(k => localStorage.removeItem(k));
-        } catch (e) {}
+        this.purgeLegacyUserCaches();
     }
 
-    /**
-     * Stale-While-Revalidate execution helper
-     * @param {string} key - Chave de identificação no cache
-     * @param {Function} fetcherFn - Função assíncrona que busca os dados atualizados no Firebase
-     * @param {Function} [onUpdateFn] - Callback invocado quando novos dados remotos chegam e são diferentes do cache
-     * @returns {Promise<any>} - Retorna os dados imediatos (do cache se existirem, ou do fetcher)
-     */
-    async fetchWithSWR(key, fetcherFn, onUpdateFn) {
-        const cached = this.get(key);
-
-        // Dispara a revalidação em segundo plano sem travar a interface
-        const revalidatePromise = (async () => {
-            try {
-                const freshData = await fetcherFn();
-                if (freshData !== null && freshData !== undefined) {
-                    const cachedStr = JSON.stringify(cached);
-                    const freshStr = JSON.stringify(freshData);
-                    
-                    // Se mudou ou não havia cache antes, salva e notifica
-                    if (cachedStr !== freshStr) {
-                        this.set(key, freshData);
-                        if (typeof onUpdateFn === 'function') {
-                            try { onUpdateFn(freshData); } catch (cbErr) {
-                                console.warn('[SWR] onUpdate callback notice:', cbErr);
-                            }
-                        }
-                    }
-                }
-                return freshData;
-            } catch (err) {
-                console.warn(`[SWR] Revalidation notice for key "${key}":`, err?.message || err);
-                return cached;
-            }
-        })();
-
-        // Se já tem cache, retorna imediatamente (0ms)
-        if (cached !== null) {
-            return cached;
-        }
-
-        // Se não tinha cache prévio, aguarda a requisição do servidor
-        return await revalidatePromise;
+    async fetchWithSWR(_key, fetcherFn, _onUpdateFn) {
+        return await fetcherFn();
     }
 }
 
-// Instância global do SWR Cache
+// Instância global (pass-through sem cache local)
 const swrCache = new SWRCacheManager();
 
 

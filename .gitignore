@@ -13,3 +13,5 @@ docs/Backup/
 docs/backup/
 docs/[Bb]ackup*/
 
+.vercel
+.env*
